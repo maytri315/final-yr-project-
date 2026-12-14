@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local samples and learned data can include camera-derived landmarks.
+signs.db
+models/isl_sequences.json
+
+# The source video corpus is several gigabytes and should be downloaded separately.
+dataset/**/*.MOV
+dataset/**/*.xlsx

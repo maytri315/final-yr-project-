@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign ⇄ Speech Translator</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#1a1d23;--mute:#667085;--line:#e3e6eb;--acc:#5b5bd6;--ok:#12a150}
+@media (prefers-color-scheme:dark){:root{--bg:#14161a;--card:#1d2026;--ink:#eceef2;--mute:#9aa3b2;--line:#2c313a;--acc:#8b8bff;--ok:#3ddc84}}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--ink);padding:16px}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--mute);margin:0 0 16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;max-width:1000px;margin:auto}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.card h2{font-size:16px;margin:0 0 10px}
+.wide{grid-column:1/-1}
+.stage{position:relative;width:100%;aspect-ratio:4/3;background:#000;border-radius:10px;overflow:hidden}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1)}
+canvas#sign{position:static;transform:none;background:var(--bg);border-radius:10px;display:block;width:100%;aspect-ratio:4/3}
+button,select,input,textarea{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+button{cursor:pointer}button.p{background:var(--acc);border-color:var(--acc);color:#fff}
+button.on{background:var(--ok);border-color:var(--ok);color:#fff}
+textarea{width:100%;resize:vertical}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;align-items:center}
+.cap{text-align:center;font-size:22px;font-weight:600;min-height:34px;margin-top:8px}
+.chip{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:99px;padding:4px 10px;margin:3px;cursor:pointer}
+.chip b{color:var(--mute);font-weight:400;cursor:pointer}
+#status{color:var(--mute);font-size:13px}
+</style>
+</head>
+<body>
+<h1>Sign ⇄ Speech Translator</h1>
+<p class="sub">Camera reads both hands + your face (so signs near the mouth work) → text + voice. Speak or type → the hand sign appears.</p>
+
+<div class="grid">
+  <section class="card">
+    <h2>1. Sign → Text</h2>
+    <div class="stage"><video id="vid" playsinline muted></video><canvas id="ov" width="640" height="480"></canvas></div>
+    <div id="seen" class="sub" style="margin:8px 0 0">Face: –   Hands: –</div>
+    <div class="row">
+      <button class="p" id="camBtn">Start camera</button>
+      <button id="clr">Clear</button>
+      <label>Recognise <select id="recognitionMode"><option value="sentences">ISL sentences</option><option value="signs">Individual signs</option></select></label>
+      <label><input type="checkbox" id="voice" checked> Speak aloud</label>
+    </div>
+    <textarea id="out" rows="3" placeholder="Recognised words appear here…" readonly></textarea>
+  </section>
+
+  <section class="card">
+    <h2>2. Speech / Text → Sign</h2>
+    <canvas id="sign" width="480" height="360"></canvas>
+    <div class="cap" id="cap"></div>
+    <p class="sub">Enter a sentence from the ISL dataset (for example, “hello how are you”) to animate its hand poses.</p>
+    <textarea id="txt" rows="2" placeholder="Type a known sentence, or press the mic and speak…"></textarea>
+    <div class="row">
+      <button id="mic">🎤 Speak</button>
+      <button class="p" id="show">Show signs</button>
+      <select id="lang"><option value="en-IN">English</option><option value="hi-IN">हिन्दी</option></select>
+    </div>
+  </section>
+
+  <section class="card wide">
+    <h2>3. Teach signs</h2>
+    <div class="row">
+      <input id="word" placeholder="Word or letter (e.g. hello, a)">
+      <button class="p" id="rec">Record sign (2 sec)</button>
+      <span id="status">Start the camera first, then hold your sign in view.</span>
+    </div>
+    <div id="dict"></div>
+  </section>
+</div>
+
+<script type="module">
+import {HandLandmarker, FaceLandmarker, FilesetResolver, DrawingUtils} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const vid = $('vid'), ov = $('ov'), octx = ov.getContext('2d'), du = new DrawingUtils(octx);
+const sg = $('sign'), sctx = sg.getContext('2d');
+const N = 132;                       // 2 hands x 66 numbers
+let VW = 640, VH = 480;
+
+let dict = {};                       // word -> array of 132-number samples
+let sequenceTemplates = [];
+let sequenceFrames = [], sequenceVotes = [], lastSequenceTime = 0, lastSentence = '';
+const status = t => $('status').textContent = t;
+const px = l => [l.x * VW, l.y * VH, l.z * VW];
+
+/* Features for ONE frame. Per hand (66 numbers):
+   - 63: hand SHAPE (21 points, wrist-relative, size-normalised)
+   - 2 : wrist position relative to the MOUTH, in "eye-distance" units
+   - 1 : hand size relative to the face
+   So "index finger touching the lips" and "flat hand on the chin" look different.
+   Slot 0 = left hand, slot 1 = right hand. Absent hand = zeros. */
+function build(hl, hd, fl) {
+  let E = 1, M = null;
+  if (fl) {
+    const a = px(fl[33]), b = px(fl[263]), u = px(fl[13]), v = px(fl[14]);
+    E = Math.hypot(a[0] - b[0], a[1] - b[1]) || 1;
+    M = [(u[0] + v[0]) / 2, (u[1] + v[1]) / 2];
+  }
+  const out = new Array(N).fill(0), used = [false, false];
+  hl.forEach((h, i) => {
+    let k = hd[i]?.[0]?.categoryName === 'Left' ? 0 : 1;
+    if (used[k]) k = 1 - k; used[k] = true;
+    const p = h.map(px), w = p[0];
+    const r = p.map(q => [q[0] - w[0], q[1] - w[1], q[2] - w[2]]);
+    const s = Math.max(...r.map(q => Math.hypot(...q))) || 1;
+    r.forEach((q, j) => q.forEach((c, d) => out[k * 66 + j * 3 + d] = c / s));
+    if (M) { out[k * 66 + 63] = (w[0] - M[0]) / E; out[k * 66 + 64] = (w[1] - M[1]) / E; out[k * 66 + 65] = s / E; }
+    else out[k * 66 + 65] = -1;   // hand-only picture: position unknown
+  });
+  return out.map(x => +x.toFixed(4));
+}
+
+// Position is compared only when both samples had a face
+function dist(f, s) {
+  let d = 0;
+  for (let k = 0; k < 2; k++) {
+    const o = k * 66, n = (f[o + 65] < 0 || s[o + 65] < 0) ? 63 : 66;
+    for (let i = o; i < o + n; i++) { const t = f[i] - s[i]; d += t * t; }
+  }
+  return Math.sqrt(d);
+}
+// Swap hands and flip left/right, so mirrored or left-handed pictures still match
+const mirror = f => f.map((_, i) => {
+  const j = (i + 66) % N, c = j % 66;
+  return (c < 63 ? c % 3 === 0 : c === 63) ? -f[j] : f[j];
+});
+
+function classify(f) {
+  const all = [], m = mirror(f);
+  for (const w in dict) for (const s of dict[w]) all.push([Math.min(dist(f, s), dist(m, s)), w]);
+  if (!all.length) return null;
+  all.sort((a, b) => a[0] - b[0]);
+  const [d, w] = all[0];
+  const c = all.slice(0, 5).filter(t => t[1] === w).length;
+  return (c >= Math.min(3, dict[w].length) && d < 1.3) ? w : null;   // raise 1.3 if it rarely recognises
+}
+
+function sequenceDistance(a, b) {
+  let previous = new Float64Array(b.length + 1).fill(Infinity);
+  let previousLength = new Uint16Array(b.length + 1);
+  previous[0] = 0;
+  for (let i = 1; i <= a.length; i++) {
+    const current = new Float64Array(b.length + 1).fill(Infinity);
+    const currentLength = new Uint16Array(b.length + 1);
+    for (let j = 1; j <= b.length; j++) {
+      let cost = previous[j - 1], length = previousLength[j - 1];
+      if (previous[j] < cost) { cost = previous[j]; length = previousLength[j]; }
+      if (current[j - 1] < cost) { cost = current[j - 1]; length = currentLength[j - 1]; }
+      current[j] = cost + dist(a[i - 1], b[j - 1]);
+      currentLength[j] = length + 1;
+    }
+    previous = current;
+    previousLength = currentLength;
+  }
+  return previous[b.length] / previousLength[b.length];
+}
+
+function classifySequence(history) {
+  const matches = [];
+  for (const template of sequenceTemplates) {
+    const n = template.samples.length;
+    if (history.length >= n) {
+      const recent = history.slice(-n);
+      const mirrored = recent.map(mirror);
+      const distance = Math.min(
+        sequenceDistance(template.samples, recent),
+        sequenceDistance(template.samples, mirrored)
+      );
+      matches.push([distance, template.label]);
+    }
+  }
+  if (!matches.length) return null;
+  matches.sort((a, b) => a[0] - b[0]);
+  const [distance, label] = matches[0];
+  return distance < 1.3 ? label : null;
+}
+
+// The most typical sample (averaging different pictures would distort the hand)
+const bestPose = w => {
+  const list = dict[w].slice(0, 80);
+  const score = x => list.reduce((t, y) => t + dist(x, y), 0);
+  return list.map(x => [score(x), x]).sort((a, b) => a[0] - b[0])[0][1];
+};
+
+// Draw a simple face + both hands, fitting the complete pose inside the canvas.
+function drawSign(f) {
+  const cx = 240, cy = 210, S = 100;
+  const hands = [];
+  let minX = cx - .78 * S, maxX = cx + .78 * S;
+  let minY = cy - 1.4 * S, maxY = cy + .5 * S;
+  for (let k = 0; k < 2; k++) {
+    const o = k * 66, hs = f[o + 65];
+    if (!hs) continue;
+    const known = hs > 0;
+    const wx = known ? cx - f[o + 63] * S : cx + (k ? 110 : -110);
+    const wy = known ? cy + f[o + 64] * S : cy + 90;
+    const sc = (known ? hs : .9) * S;
+    const points = Array.from({length: 21}, (_, i) =>
+      [wx - f[o + i * 3] * sc, wy + f[o + i * 3 + 1] * sc]
+    );
+    for (const [x, y] of points) {
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    }
+    hands.push({k, points});
+  }
+  const margin = 20;
+  const scale = Math.min(1, (480 - 2 * margin) / (maxX - minX), (360 - 2 * margin) / (maxY - minY));
+  const offsetX = (480 - (minX + maxX) * scale) / 2;
+  const offsetY = (360 - (minY + maxY) * scale) / 2;
+  sctx.clearRect(0, 0, 480, 360);
+  sctx.save();
+  sctx.translate(offsetX, offsetY);
+  sctx.scale(scale, scale);
+  sctx.strokeStyle = '#8a8f9c'; sctx.lineWidth = 3; sctx.fillStyle = '#8a8f9c';
+  sctx.beginPath(); sctx.ellipse(cx, cy - .45 * S, .78 * S, .95 * S, 0, 0, 7); sctx.stroke();
+  [-1, 1].forEach(sd => { sctx.beginPath(); sctx.ellipse(cx + sd * .33 * S, cy - .72 * S, .13 * S, .06 * S, 0, 0, 7); sctx.stroke(); });
+  sctx.beginPath(); sctx.moveTo(cx, cy - .6 * S); sctx.lineTo(cx - .08 * S, cy - .3 * S); sctx.lineTo(cx + .08 * S, cy - .3 * S); sctx.stroke();
+  sctx.beginPath(); sctx.ellipse(cx, cy, .27 * S, .06 * S, 0, 0, 7); sctx.fill();
+  for (const {k, points} of hands) {
+    sctx.strokeStyle = k ? '#e0568a' : '#5b5bd6'; sctx.lineWidth = 6; sctx.lineCap = 'round';
+    CONN.forEach(([a, b]) => { sctx.beginPath(); sctx.moveTo(...points[a]); sctx.lineTo(...points[b]); sctx.stroke(); });
+    sctx.fillStyle = '#fff';
+    for (const [x, y] of points) { sctx.beginPath(); sctx.arc(x, y, 4, 0, 7); sctx.fill(); }
+  }
+  sctx.restore();
+}
+
+// ---------- Camera + Sign -> Text ----------
+let hand, face, running = false, recLeft = 0, recStart = 0, recWord = '', hist = [], lastWord = '', lastT = 0;
+
+async function startCam() {
+  try {
+    if (!hand) {
+      status('Loading hand + face models…');
+      const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+      const base = "https://storage.googleapis.com/mediapipe-models/";
+      hand = await HandLandmarker.createFromOptions(fs, {baseOptions: {modelAssetPath: base + "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"}, runningMode: "VIDEO", numHands: 2});
+      face = await FaceLandmarker.createFromOptions(fs, {baseOptions: {modelAssetPath: base + "face_landmarker/face_landmarker/float16/1/face_landmarker.task"}, runningMode: "VIDEO", numFaces: 1});
+    }
+    vid.srcObject = await navigator.mediaDevices.getUserMedia({video: {width: 640, height: 480}});
+    await vid.play();
+    VW = ov.width = vid.videoWidth; VH = ov.height = vid.videoHeight;
+    running = true; $('camBtn').textContent = 'Stop camera'; $('camBtn').classList.add('on');
+    status('Camera on. Keep your face and hands in view.');
+    loop();
+  } catch (e) { status('Could not start camera: ' + e.message); }
+}
+function stopCam() {
+  running = false; vid.srcObject?.getTracks().forEach(t => t.stop());
+  octx.clearRect(0, 0, ov.width, ov.height); $('camBtn').textContent = 'Start camera'; $('camBtn').classList.remove('on');
+}
+$('camBtn').onclick = () => running ? stopCam() : startCam();
+$('recognitionMode').onchange = () => {
+  hist = []; lastWord = '';
+  sequenceFrames = []; sequenceVotes = []; lastSentence = '';
+};
+
+function loop() {
+  if (!running) return;
+  const t = performance.now();
+  const hr = hand.detectForVideo(vid, t), fr = face.detectForVideo(vid, t);
+  octx.clearRect(0, 0, ov.width, ov.height);
+  const fl = fr.faceLandmarks[0], hl = hr.landmarks;
+  if (fl) {
+    du.drawConnectors(fl, FaceLandmarker.FACE_LANDMARKS_FACE_OVAL, {color: '#8b8bff', lineWidth: 2});
+    du.drawConnectors(fl, FaceLandmarker.FACE_LANDMARKS_LIPS, {color: '#ff7aa2', lineWidth: 2});
+    du.drawConnectors(fl, FaceLandmarker.FACE_LANDMARKS_LEFT_EYE, {color: '#8b8bff', lineWidth: 1});
+    du.drawConnectors(fl, FaceLandmarker.FACE_LANDMARKS_RIGHT_EYE, {color: '#8b8bff', lineWidth: 1});
+  }
+  hl.forEach(h => { du.drawConnectors(h, HandLandmarker.HAND_CONNECTIONS, {color: '#3ddc84', lineWidth: 3}); du.drawLandmarks(h, {color: '#fff', radius: 2}); });
+  $('seen').textContent = `Face: ${fl ? '✓' : '✗ not visible'}   Hands: ${hl.length}`;
+
+  if (hl.length) {
+    const f = build(hl, hr.handedness, fl);
+    if (recLeft > 0) {
+      dict[recWord].push(f);
+      --recLeft;
+      status(`Recording "${recWord}"… ${recLeft + 1} frames remaining.`);
+      if (recLeft === 0) saveRecording();
+    } else if (sequenceTemplates.length && $('recognitionMode').value === 'sentences') {
+      const now = Date.now();
+      if (now - lastSequenceTime >= 500) {
+        sequenceFrames.push(f);
+        if (sequenceFrames.length > 80) sequenceFrames.shift();
+        const sentence = classifySequence(sequenceFrames);
+        sequenceVotes.push(sentence);
+        if (sequenceVotes.length > 3) sequenceVotes.shift();
+        if (sentence && sequenceVotes.length === 3 && sequenceVotes.every(vote => vote === sentence) && sentence !== lastSentence) {
+          $('out').value += ($('out').value ? ' ' : '') + sentence;
+          if ($('voice').checked) speak(sentence);
+          lastSentence = sentence;
+        }
+        lastSequenceTime = now;
+      }
+    } else {
+      const w = classify(f), now = Date.now();
+      hist.push(w); if (hist.length > 10) hist.shift();
+      if (w && hist.length === 10 && hist.every(x => x === w) && (w !== lastWord || now - lastT > 2500)) {
+        const output = w.length === 1 ? w.toUpperCase() : w;
+        $('out').value += ($('out').value ? ' ' : '') + output;
+        if ($('voice').checked) speak(output);
+        lastWord = w; lastT = now;
+      }
+    }
+  } else {
+    hist = []; lastWord = '';
+    sequenceFrames = []; sequenceVotes = []; lastSentence = '';
+  }
+  requestAnimationFrame(loop);
+}
+const speak = t => { const u = new SpeechSynthesisUtterance(t); u.lang = $('lang').value; speechSynthesis.speak(u); };
+$('clr').onclick = () => $('out').value = '';
+
+// ---------- Teach ----------
+$('rec').onclick = () => {
+  const w = $('word').value.trim().toLowerCase();
+  if (!w) return status('Type the word for this sign first.');
+  if (!running) return status('Start the camera first.');
+  dict[w] = dict[w] || []; recWord = w; recStart = dict[w].length; recLeft = 40;
+  status(`Recording "${w}"… keep a hand in view.`);
+};
+// ---------- Server ----------
+async function api(url, options) {
+  const r = await fetch(url, options);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+}
+async function refresh() {
+  try {
+    const [signs, sequences] = await Promise.all([api('/api/signs'), api('/api/isl-sequences')]);
+    dict = signs;
+    sequenceTemplates = sequences.templates;
+    $('recognitionMode').value = sequenceTemplates.length ? 'sentences' : 'signs';
+    renderDict();
+    if (sequenceTemplates.length) status(`Loaded ${sequenceTemplates.length} Indian Sign Language sentence examples.`);
+  }
+  catch (e) { status('Cannot reach the server: ' + e.message); }
+}
+async function saveRecording() {
+  const word = recWord, samples = dict[word].slice(recStart);
+  if (!samples.length) {
+    status(`Nothing recorded for "${word}". Keep a hand visible and try again.`);
+    return;
+  }
+  renderDict();
+  try {
+    await api('/api/samples', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({word, samples})});
+    status(`Saved "${word}". Add more angles or another word.`);
+  } catch (e) { status('Not saved: ' + e.message); }
+}
+
+function renderDict() {
+  const box = $('dict'); box.innerHTML = '';
+  Object.keys(dict).forEach(w => {
+    const c = document.createElement('span'); c.className = 'chip';
+    const label = w.length === 1 ? w.toUpperCase() : w;
+    c.textContent = `${label} (${dict[w].length})`;
+    c.onclick = () => showSign(w, label);
+    const x = document.createElement('b'); x.textContent = '✕';
+    x.onclick = async e => {
+      e.stopPropagation();
+      try { await api('/api/signs?word=' + encodeURIComponent(w), {method: 'DELETE'}); delete dict[w]; renderDict(); }
+      catch (err) { status('Not deleted: ' + err.message); }
+    };
+    c.append(x); box.append(c);
+  });
+}
+
+// ---------- Text/Speech -> Sign ----------
+let playId = 0;
+function showSign(key, caption) {
+  if (key && dict[key]) drawSign(bestPose(key)); else sctx.clearRect(0, 0, 480, 360);
+  $('cap').textContent = caption;
+  return new Promise(r => setTimeout(r, 1200));
+}
+async function showSentence(template, id) {
+  const frames = template.samples;
+  $('cap').textContent = template.label;
+  for (const frame of frames) {
+    if (id !== playId) return;
+    drawSign(frame);
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+}
+const normalizeSentence = text => text.toLocaleLowerCase()
+  .replace(/[\p{P}\p{S}]+/gu, ' ').replace(/\s+/g, ' ').trim();
+async function playSigns(text) {
+  const id = ++playId;
+  const normalized = normalizeSentence(text);
+  const sentence = sequenceTemplates.find(template =>
+    [template.english, template.marathi, template.label].some(value => normalizeSentence(value) === normalized)
+  );
+  if (sentence) {
+    await showSentence(sentence, id);
+    return;
+  }
+  const words = text.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || [];
+  for (const w of words) {
+    if (id !== playId) return;
+    if (dict[w]) await showSign(w, w);
+    else if ([...w].every(ch => dict[ch])) for (const ch of w) { if (id !== playId) return; await showSign(ch, `${w}  →  ${ch}`); }
+    else await showSign(null, `${w} (not taught yet)`);
+  }
+  if (id === playId) { sctx.clearRect(0, 0, 480, 360); $('cap').textContent = ''; }
+}
+$('show').onclick = () => playSigns($('txt').value);
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let sr = null;
+$('mic').onclick = () => {
+  if (!SR) return alert('Speech recognition needs Chrome or Edge.');
+  if (sr) { sr.stop(); return; }
+  sr = new SR(); sr.lang = $('lang').value; sr.continuous = true; sr.interimResults = false;
+  sr.onresult = e => { const t = e.results[e.results.length - 1][0].transcript; $('txt').value = t; playSigns(t); };
+  sr.onend = () => { sr = null; $('mic').textContent = '🎤 Speak'; $('mic').classList.remove('on'); };
+  sr.start(); $('mic').textContent = '⏹ Listening…'; $('mic').classList.add('on');
+};
+refresh();
+</script>
+</body>
+</html>
